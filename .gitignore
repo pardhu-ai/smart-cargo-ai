@@ -1,0 +1,26 @@
+# Local secrets and environment files. Keep safe examples versioned.
+**/.env
+**/.env.*
+!**/.env.example
+
+# Python environments, bytecode, and test/tool caches
+**/.venv/
+**/venv/
+**/__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Model checkpoints are local binary artifacts
+*.pt
+
+# Build outputs and editor/OS files
+target/
+.idea/
+*.iml
+.DS_Store
+
+# Temporary direct-to-provider API smoke tests (automated tests stay tracked)
+/backend/cargo-ai/test_groq.py
+/backend/cargo-ai/test_groq_vision.py

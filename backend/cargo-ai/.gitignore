@@ -1,0 +1,13 @@
+# Local Python environment and secrets
+.venv/
+.env
+
+# Python bytecode and caches
+__pycache__/
+**/__pycache__/
+*.py[cod]
+
+# Local test and tooling artifacts
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
