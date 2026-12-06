@@ -11,10 +11,37 @@ from fastapi.testclient import TestClient
 from app.config import PROJECT_ROOT
 from app.main import app
 from analysis.groq_service import GroqVisionRequestFailed
-from detection.uploads import MAX_UPLOAD_BYTES
+from detection.uploads import MAX_UPLOAD_BYTES, decode_uploaded_image
 
 
 SAMPLE_IMAGE = PROJECT_ROOT / "frontend" / "assets" / "container-open-transparent.png"
+MOCK_YOLO_RESULT = {
+    "model_name": "yolo26n",
+    "image_width": 1672,
+    "image_height": 941,
+    "total_carton_detections": 1,
+    "detections": [
+        {
+            "class_name": "Carton",
+            "confidence": 0.96,
+            "bounding_box": {"x1": 20, "y1": 30, "x2": 150, "y2": 180},
+        }
+    ],
+    "inference_time_ms": 12.4,
+}
+MOCK_GROQ_RESULT = {
+    "provider": "groq",
+    "model": "qwen/qwen3.8-27b",
+    "analysis_type": "visual_observation_estimate",
+    "carton_count_estimate": {"value": 2, "is_ai_estimate": True, "verified": False},
+    "observations": {
+        "visible_carton_descriptions": ["Brown cardboard cartons."],
+        "shipping_labels": [],
+        "handling_symbols": [],
+        "packaging_condition": "No obvious damage is visible.",
+        "uncertainties": ["Some cartons may be occluded."],
+    },
+}
 
 
 class DetectionApiTests(unittest.TestCase):
@@ -37,6 +64,11 @@ class DetectionApiTests(unittest.TestCase):
     def tearDownClass(cls) -> None:
         cls.client_context.__exit__(None, None, None)
         cls.groq_factory_patch.stop()
+
+    def setUp(self) -> None:
+        self.groq_service.is_configured = True
+        self.groq_service.analyze.reset_mock()
+        self.groq_service.analyze.side_effect = None
 
     def test_health_endpoint_is_preserved(self) -> None:
         response = self.client.get("/health")
@@ -211,6 +243,124 @@ class DetectionApiTests(unittest.TestCase):
 
         self.assertEqual(unsupported.status_code, 415)
         self.assertEqual(oversized.status_code, 413)
+
+    def test_combined_endpoint_returns_both_service_results(self) -> None:
+        yolo_service = self.client.app.state.yolo_detection_service
+        self.groq_service.analyze.side_effect = None
+        self.groq_service.analyze.return_value = MOCK_GROQ_RESULT
+        with (
+            patch.object(yolo_service, "detect", return_value=MOCK_YOLO_RESULT) as detect,
+            patch(
+                "analysis.router.decode_uploaded_image",
+                new_callable=AsyncMock,
+                wraps=decode_uploaded_image,
+            ) as decode,
+        ):
+            response = self.client.post(
+                "/api/v1/analysis/combined",
+                files={"file": ("container.png", SAMPLE_IMAGE.read_bytes(), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200, response.text)
+        body = response.json()
+        self.assertEqual(body["workflow_status"], "success")
+        self.assertEqual(body["yolo_detection"], {"status": "success", "result": MOCK_YOLO_RESULT})
+        self.assertEqual(body["groq_analysis"], {"status": "success", "result": MOCK_GROQ_RESULT})
+        self.assertTrue(body["groq_analysis"]["result"]["carton_count_estimate"]["is_ai_estimate"])
+        self.assertFalse(body["groq_analysis"]["result"]["carton_count_estimate"]["verified"])
+        detect.assert_called_once()
+        decode.assert_awaited_once()
+        self.groq_service.analyze.assert_awaited_once()
+        self.assertEqual(detect.call_args.args[0].shape, self.groq_service.analyze.await_args.args[0].shape)
+
+    def test_combined_endpoint_keeps_yolo_result_when_groq_fails(self) -> None:
+        yolo_service = self.client.app.state.yolo_detection_service
+        self.groq_service.analyze.side_effect = GroqVisionRequestFailed()
+        with patch.object(yolo_service, "detect", return_value=MOCK_YOLO_RESULT):
+            response = self.client.post(
+                "/api/v1/analysis/combined",
+                files={"file": ("container.png", SAMPLE_IMAGE.read_bytes(), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["workflow_status"], "partial_success")
+        self.assertEqual(body["yolo_detection"]["result"], MOCK_YOLO_RESULT)
+        self.assertEqual(body["groq_analysis"]["status"], "failed")
+        self.assertEqual(body["groq_analysis"]["error"]["code"], "groq_analysis_failed")
+        self.assertNotIn("stack", body["groq_analysis"]["error"]["message"].lower())
+
+    def test_combined_endpoint_keeps_groq_result_when_yolo_fails(self) -> None:
+        yolo_service = self.client.app.state.yolo_detection_service
+        self.groq_service.analyze.side_effect = None
+        self.groq_service.analyze.return_value = MOCK_GROQ_RESULT
+        with patch.object(yolo_service, "detect", side_effect=RuntimeError("internal YOLO details")):
+            response = self.client.post(
+                "/api/v1/analysis/combined",
+                files={"file": ("container.png", SAMPLE_IMAGE.read_bytes(), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 200)
+        body = response.json()
+        self.assertEqual(body["workflow_status"], "partial_success")
+        self.assertEqual(body["yolo_detection"]["status"], "failed")
+        self.assertEqual(body["yolo_detection"]["error"]["code"], "yolo_inference_failed")
+        self.assertNotIn("internal YOLO details", response.text)
+        self.assertEqual(body["groq_analysis"]["result"], MOCK_GROQ_RESULT)
+
+    def test_combined_endpoint_reports_both_failures(self) -> None:
+        yolo_service = self.client.app.state.yolo_detection_service
+        self.groq_service.analyze.side_effect = GroqVisionRequestFailed()
+        with patch.object(yolo_service, "detect", side_effect=RuntimeError("private details")):
+            response = self.client.post(
+                "/api/v1/analysis/combined",
+                files={"file": ("container.png", SAMPLE_IMAGE.read_bytes(), "image/png")},
+            )
+
+        self.assertEqual(response.status_code, 502)
+        body = response.json()
+        self.assertEqual(body["workflow_status"], "failed")
+        self.assertEqual(body["yolo_detection"]["status"], "failed")
+        self.assertEqual(body["groq_analysis"]["status"], "failed")
+        self.assertNotIn("private details", response.text)
+
+    def test_combined_endpoint_returns_503_when_both_services_unavailable(self) -> None:
+        self.groq_service.is_configured = False
+        with patch.object(self.client.app.state, "yolo_detection_service", None):
+            response = self.client.post(
+                "/api/v1/analysis/combined",
+                files={"file": ("container.png", SAMPLE_IMAGE.read_bytes(), "image/png")},
+            )
+        self.groq_service.is_configured = True
+
+        self.assertEqual(response.status_code, 503)
+        self.assertEqual(response.json()["workflow_status"], "failed")
+
+    def test_combined_endpoint_preserves_invalid_upload_responses(self) -> None:
+        invalid_image = self.client.post(
+            "/api/v1/analysis/combined",
+            files={"file": ("broken.png", b"not an image", "image/png")},
+        )
+        oversized = self.client.post(
+            "/api/v1/analysis/combined",
+            files={"file": ("large.png", b"x" * (MAX_UPLOAD_BYTES + 1), "image/png")},
+        )
+        unsupported = self.client.post(
+            "/api/v1/analysis/combined",
+            files={"file": ("notes.txt", b"not an image", "text/plain")},
+        )
+
+        self.assertEqual(invalid_image.status_code, 400)
+        self.assertEqual(oversized.status_code, 413)
+        self.assertEqual(unsupported.status_code, 415)
+
+    def test_existing_yolo_unavailable_error_is_http_503(self) -> None:
+        with patch.object(self.client.app.state, "yolo_detection_service", None):
+            response = self.client.post(
+                "/api/v1/detection/yolo",
+                files={"file": ("container.png", SAMPLE_IMAGE.read_bytes(), "image/png")},
+            )
+        self.assertEqual(response.status_code, 503)
 
 
 if __name__ == "__main__":
