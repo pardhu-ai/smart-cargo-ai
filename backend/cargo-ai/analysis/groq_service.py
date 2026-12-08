@@ -12,6 +12,9 @@ import cv2
 import numpy as np
 from dotenv import load_dotenv
 from groq import APITimeoutError, AsyncGroq, GroqError
+from pydantic import ValidationError
+
+from analysis.face_schemas import GroqFaceSuggestionPayload
 
 logger = logging.getLogger(__name__)
 
@@ -93,6 +96,108 @@ USER_PROMPT = """Analyze this cargo image and report:
 6. Uncertainty and image limitations.
 
 The count is an AI estimate, not a verified detection count. Do not estimate physical dimensions or depth."""
+
+_NORMALIZED_POINT_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "x": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+        "y": {"type": "number", "minimum": 0.0, "maximum": 1.0},
+    },
+    "required": ["x", "y"],
+    "additionalProperties": False,
+}
+_NORMALIZED_CORNERS_SCHEMA: dict[str, Any] = {
+    "anyOf": [
+        {
+            "type": "array",
+            "items": _NORMALIZED_POINT_SCHEMA,
+            "minItems": 4,
+            "maxItems": 4,
+        },
+        {"type": "null"},
+    ]
+}
+_UNCERTAINTY_SCHEMA: dict[str, Any] = {
+    "type": "array",
+    "items": {
+        "type": "string",
+        "enum": [
+            "partial_occlusion",
+            "blur",
+            "perspective_distortion",
+            "cropped_edge",
+            "ambiguous_face",
+            "low_resolution",
+            "other",
+        ],
+    },
+    "maxItems": 8,
+}
+FACE_SUGGESTION_SCHEMA: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "face_candidates": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "face_type": {"type": "string", "enum": ["front", "side", "top", "unknown"]},
+                    "corners_normalized": _NORMALIZED_CORNERS_SCHEMA,
+                    "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "explanation": {"type": "string", "maxLength": 300},
+                    "uncertainty_flags": _UNCERTAINTY_SCHEMA,
+                },
+                "required": [
+                    "face_type",
+                    "corners_normalized",
+                    "confidence",
+                    "explanation",
+                    "uncertainty_flags",
+                ],
+                "additionalProperties": False,
+            },
+            "maxItems": 8,
+        },
+        "reference_candidates": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "marker_type": {"type": "string", "minLength": 1, "maxLength": 80},
+                    "visible_text": {
+                        "anyOf": [
+                            {"type": "string", "maxLength": 200},
+                            {"type": "null"},
+                        ]
+                    },
+                    "corners_normalized": _NORMALIZED_CORNERS_SCHEMA,
+                    "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                    "explanation": {"type": "string", "maxLength": 300},
+                    "uncertainty_flags": _UNCERTAINTY_SCHEMA,
+                },
+                "required": [
+                    "marker_type",
+                    "visible_text",
+                    "corners_normalized",
+                    "confidence",
+                    "explanation",
+                    "uncertainty_flags",
+                ],
+                "additionalProperties": False,
+            },
+            "maxItems": 8,
+        },
+        "limitations": {
+            "type": "array",
+            "items": {"type": "string", "maxLength": 300},
+            "maxItems": 12,
+        },
+    },
+    "required": ["face_candidates", "reference_candidates", "limitations"],
+    "additionalProperties": False,
+}
+
+FACE_SUGGESTION_SYSTEM_PROMPT = """You are a cautious visual annotation assistant. Report only edges and markers that are visibly supported by the supplied images. Never infer hidden edges or missing corners. Never estimate physical dimensions, depth, scale, or the actual size of a reference marker. Coordinates are unverified suggestions, not measurements. Use qualitative confidence only, never a numeric probability. Return null corners whenever any of the four corners is hidden, cropped, or ambiguous. Return only the exact structured fields requested."""
 
 
 class GroqVisionError(Exception):
@@ -188,6 +293,84 @@ class GroqVisionService:
         except GroqVisionError:
             raise
         except (GroqError, json.JSONDecodeError, IndexError, AttributeError, TypeError, ValueError) as error:
+            raise GroqVisionRequestFailed from error
+
+    async def suggest_faces(
+        self,
+        image: np.ndarray,
+        carton_crop: np.ndarray,
+        *,
+        image_width: int,
+        image_height: int,
+        carton_bounding_box: dict[str, float],
+        crop_bounds: dict[str, int],
+    ) -> dict[str, object]:
+        """Return schema-validated, unverified face and marker coordinate suggestions."""
+        if self._client is None:
+            raise GroqVisionUnavailable
+
+        try:
+            full_bytes, crop_bytes = await asyncio.gather(
+                asyncio.to_thread(self._encode_jpeg, image),
+                asyncio.to_thread(self._encode_jpeg, carton_crop),
+            )
+            full_uri = "data:image/jpeg;base64," + base64.b64encode(full_bytes).decode("ascii")
+            crop_uri = "data:image/jpeg;base64," + base64.b64encode(crop_bytes).decode("ascii")
+            if len(full_uri) + len(crop_uri) > GROQ_IMAGE_DATA_URI_LIMIT:
+                raise GroqVisionImageTooLarge
+
+            prompt = f"""Identify visible carton faces and possible known-size reference-marker candidates.
+
+Image 1 is the original full image, width={image_width}, height={image_height}. It defines the ONLY coordinate frame for every returned corner: normalized x and y in [0.0, 1.0], origin at the top-left, x increases right, y increases down. Normalize pixel x by (width - 1) and pixel y by (height - 1). Four corners, when fully visible, must be clockwise in image coordinates: top-left, top-right, bottom-right, bottom-left.
+
+Image 2 is a crop of the selected YOLO carton from Image 1. Its original-image crop bounds are {crop_bounds}. Use it only as a detail view; all coordinates must still refer to Image 1. The selected carton YOLO box in Image 1 is {carton_bounding_box}. Suggest visible faces of this carton only.
+
+Return up to 8 face candidates and up to 8 reference candidates. Face labels are front, side, top, or unknown. Include four normalized corners only if all four corners are clearly identifiable. Otherwise return null corners and explain the ambiguity. Report qualitative confidence as low, medium, or high, plus concise visual explanation and applicable uncertainty flags (partial_occlusion, blur, perspective_distortion, cropped_edge, ambiguous_face, low_resolution, other).
+
+For reference candidates, report only a visible marker type/text and its visible corners if all four are identifiable. Do not infer marker dimensions or claim that it is calibrated or coplanar. Do not return physical dimensions, scale, probabilities, or hidden geometry. If no candidate is visible, return an empty list. Include image limitations. Return only the required JSON schema."""
+
+            completion = await self._client.chat.completions.create(
+                model=GROQ_MODEL,
+                messages=[
+                    {"role": "system", "content": FACE_SUGGESTION_SYSTEM_PROMPT},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": prompt},
+                            {"type": "image_url", "image_url": {"url": full_uri}},
+                            {"type": "image_url", "image_url": {"url": crop_uri}},
+                        ],
+                    },
+                ],
+                response_format={
+                    "type": "json_schema",
+                    "json_schema": {
+                        "name": "carton_face_suggestions",
+                        "strict": True,
+                        "schema": FACE_SUGGESTION_SCHEMA,
+                    },
+                },
+                temperature=0.0,
+                max_completion_tokens=2200,
+            )
+            content = completion.choices[0].message.content
+            if not content:
+                raise GroqVisionRequestFailed
+            parsed = GroqFaceSuggestionPayload.model_validate_json(content)
+            return parsed.model_dump(mode="json")
+        except APITimeoutError as error:
+            raise GroqVisionTimeout from error
+        except GroqVisionError:
+            raise
+        except (
+            GroqError,
+            json.JSONDecodeError,
+            ValidationError,
+            IndexError,
+            AttributeError,
+            TypeError,
+            ValueError,
+        ) as error:
             raise GroqVisionRequestFailed from error
 
     @staticmethod

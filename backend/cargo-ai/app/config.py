@@ -1,5 +1,6 @@
 """Project paths and model checkpoint configuration."""
 
+import os
 from pathlib import Path
 
 
@@ -12,6 +13,23 @@ MODEL_CHECKPOINTS = {
     "yolo11n": ("best.pt", "last.pt"),
     "yolo26n": ("best.pt", "last.pt"),
 }
+
+DEFAULT_CORS_ALLOWED_ORIGINS = (
+    "http://localhost:5500",
+    "http://127.0.0.1:5500",
+)
+
+
+def cors_allowed_origins() -> list[str]:
+    """Return explicit browser origins; production can provide a comma-separated override."""
+    configured = os.getenv("SMARTCARGO_CORS_ORIGINS")
+    if configured is None:
+        return list(DEFAULT_CORS_ALLOWED_ORIGINS)
+
+    origins = [origin.strip() for origin in configured.split(",") if origin.strip()]
+    if not origins or any("*" in origin for origin in origins):
+        raise ValueError("SMARTCARGO_CORS_ORIGINS must contain explicit origins, not a wildcard")
+    return origins
 
 
 def checkpoint_path(model_name: str, checkpoint_name: str) -> Path:

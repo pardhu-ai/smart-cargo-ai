@@ -30,6 +30,10 @@ uvicorn app.main:app --reload
 
 The API listens at `http://127.0.0.1:8000` by default. Visit `/health` for service status, `/models` for checkpoint presence, and `/docs` for the interactive API schema.
 
+#### Local frontend CORS
+
+The FastAPI service permits browser requests from `http://localhost:5500` and `http://127.0.0.1:5500` for local static frontend development. CORS permits `GET`, `POST`, `PUT`, `PATCH`, and `DELETE`, with `Accept`, `Content-Type`, and `Authorization` headers; credentials are disabled and origins are never wildcarded. To use explicit production origins, set `SMARTCARGO_CORS_ORIGINS` to a comma-separated list of allowed origins before starting the service (for example, `https://app.example.com`).
+
 At startup, the service loads `models/yolo26n/best.pt` once. Both `POST /api/v1/detection/yolo` and `POST /api/v1/detection/yolo/annotated` accept JPEG, PNG, WebP, BMP, or TIFF files as multipart field `file`, up to 10 MiB and 40 megapixels. The JSON endpoint returns carton class names, confidence scores, source-image pixel coordinates, image dimensions, and inference duration. The annotated endpoint returns an in-memory JPEG with carton boxes, class names, and confidence percentages. Both endpoints use the same startup-loaded model. Checkpoint paths are resolved from the project root, not from a machine-specific absolute path.
 
 ### Groq Vision analysis
@@ -43,6 +47,84 @@ Open `http://127.0.0.1:8000/docs`, expand **POST `/api/v1/analysis/groq`**, choo
 `POST /api/v1/analysis/combined` accepts one multipart image in the `file` field and validates/decodes it once. It runs the startup-loaded YOLO26n service and the startup-created Groq Vision client concurrently. The response keeps their original service payloads separate under `yolo_detection.result` and `groq_analysis.result`; each section has a `status` and includes a sanitized `error` instead of `result` when that service fails. `workflow_status` is `success`, `partial_success`, or `failed`. YOLO detections remain the primary detection result; Groq's carton count remains an explicitly unverified AI estimate. If one analysis fails, the other result is retained. If both fail, the endpoint returns HTTP 502, or 503 when a service is unavailable.
 
 In Swagger at `http://127.0.0.1:8000/docs`, expand **POST `/api/v1/analysis/combined`**, select **Try it out**, upload a supported image, and execute. The request format and upload limits match the individual YOLO and Groq endpoints.
+
+### Cargo inventory and verification
+
+Inventory sessions are temporary and process-local. Create one from the `yolo_detection.result` object returned by a successful `/api/v1/analysis/combined` request (or the flat result from `/api/v1/detection/yolo`). Only YOLO `detections` create inventory records; Groq estimates are not accepted or used. The existing analysis and detection response formats are unchanged.
+
+#### Create a draft inventory
+
+`POST /api/v1/inventory/sessions` accepts JSON containing the YOLO result under `source_detection`:
+
+```json
+{
+  "source_detection": {
+    "model_name": "yolo26n",
+    "image_width": 640,
+    "image_height": 480,
+    "total_carton_detections": 1,
+    "detections": [
+      {
+        "class_name": "Carton",
+        "confidence": 0.96,
+        "bounding_box": {"x1": 20, "y1": 30, "x2": 150, "y2": 180}
+      }
+    ],
+    "inference_time_ms": 12.4
+  }
+}
+```
+
+The `201` response contains an `inventory_id`, session status `draft`, image dimensions, carton count, and carton records. Each YOLO record has a server-generated `carton_id`, `source: "yolo"`, `review_status: "pending"`, current class/confidence/bounding box, and `original_detection` holding the original class, confidence, and box. Editing a class or box never changes that original snapshot.
+
+```json
+{
+  "inventory_id": "<server-generated UUID>",
+  "status": "draft",
+  "model_name": "yolo26n",
+  "image_width": 640,
+  "image_height": 480,
+  "carton_count": 1,
+  "cartons": [
+    {
+      "carton_id": "<server-generated UUID>",
+      "source": "yolo",
+      "class_name": "Carton",
+      "confidence": 0.96,
+      "bounding_box": {"x1": 20, "y1": 30, "x2": 150, "y2": 180},
+      "original_detection": {
+        "class_name": "Carton",
+        "confidence": 0.96,
+        "bounding_box": {"x1": 20, "y1": 30, "x2": 150, "y2": 180}
+      },
+      "review_status": "pending"
+    }
+  ]
+}
+```
+
+#### Manage and verify cartons
+
+- `GET /api/v1/inventory/sessions/{inventory_id}` — read the current inventory.
+- `POST /api/v1/inventory/sessions/{inventory_id}/cartons` — add a manual carton. Example body: `{"class_name":"Carton"}` or `{"class_name":"Carton","bounding_box":{"x1":10,"y1":10,"x2":100,"y2":100}}`. Manual records have `source: "manual"`, `confidence: null`, and `original_detection: null`; a box is optional.
+- `PATCH /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}` — edit `class_name` and/or `bounding_box`. Confidence, source, IDs, and original detections cannot be edited. An edit returns the carton to `pending` review.
+- `DELETE /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}` — remove a carton; returns `204 No Content`.
+- `POST /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}/verify` — mark a carton `verified`.
+- `POST /api/v1/inventory/sessions/{inventory_id}/confirm` — set session status to `confirmed` only when every remaining carton has `review_status: "verified"`, complete length/width/height dimensions, and `dimensions.verification_status: "verified"`. A `409` response contains `detail.message` and `detail.carton_failures`; each failure identifies a `carton_id` and reason codes (`carton_review_pending`, `dimensions_missing`, `dimensions_incomplete`, or `dimension_verification_pending`). Empty inventories remain confirmable under the existing policy.
+
+#### Carton dimensions and calibrated face measurement
+
+- `PUT /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}/dimensions` — save the complete `length`, `width`, and `height` in centimetres. The optional `axis_provenance` object must contain all three axes, each with `source` (`manual` or `opencv_planar_estimate`) and `is_estimate`; omitting it preserves legacy all-manual behavior. Every PUT resets dimension verification to `pending`.
+- `PATCH /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}/dimensions` — update one or more of `length`, `width`, `height`. A complete dimensions object must already exist. Updated axes become manual; untouched values and provenance remain unchanged; verification resets to `pending`.
+- `POST /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}/dimensions/verify` — mark existing complete dimensions verified. This changes only `verification_status`; it does not remove estimate provenance.
+- `POST /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}/faces/suggest` — multipart field `file`; returns Groq face/reference-marker suggestions in original-image pixel coordinates with `verified: false` and `user_confirmation_required: true`. It does not calculate or save dimensions.
+- `POST /api/v1/inventory/sessions/{inventory_id}/cartons/{carton_id}/dimensions/measure-face` — multipart fields: `file`, `calibration` (JSON string with `reference_width_cm`, `reference_height_cm`, `corners_px`, `coplanar_with_carton_face: true`), `carton_face` (JSON string with four `corners_px`), and `user_confirmed=true`. The response is an estimate for two planar axes or `insufficient_information`; it never saves dimensions, and the third axis remains unresolved. The reference and carton face must genuinely be coplanar, which the image cannot independently prove.
+
+Dimension values must be finite, positive centimetres no greater than 1000. Face suggestion/measurement uploads use the shared JPEG, PNG, WebP, BMP, or TIFF decoder with 10 MiB and 40 megapixel limits. Missing inventory/cartons return `404`; invalid inputs return `400`, `413`, `415`, or `422` as applicable; attempts to change confirmed inventory or verify missing dimensions return `409`.
+
+Confirmed sessions are immutable. The API validates confidence in `[0, 1]`, positive image dimensions up to 40 megapixels, ordered pixel coordinates within the image, matching detection counts, and a maximum of 500 cartons per session. Invalid request models return `422`; missing sessions/cartons return `404`; attempts to modify confirmed sessions or confirm sessions with incomplete review/dimensions return `409`.
+
+Because there is no authentication or persistence yet, the inventory store is in memory, is lost when the service restarts, and is not shared across multiple worker processes. The create request validates the submitted YOLO result but cannot cryptographically prove it came from this service; this phase is intended for the current frontend verification flow, not as an authenticated or durable source of record.
 
 ## Test
 

@@ -4,12 +4,15 @@ from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 
 from analysis.groq_service import GroqVisionService
 from analysis.router import router as analysis_router
-from app.config import MODEL_CHECKPOINTS, checkpoint_path
+from app.config import MODEL_CHECKPOINTS, checkpoint_path, cors_allowed_origins
 from detection.router import router as detection_router
 from detection.service import YoloDetectionService
+from inventory.router import router as inventory_router
+from inventory.service import InventoryService
 
 
 @asynccontextmanager
@@ -20,7 +23,9 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     )
     groq_vision_service = GroqVisionService.from_environment()
     application.state.groq_vision_service = groq_vision_service
+    application.state.inventory_service = InventoryService()
     yield
+    application.state.inventory_service = None
     application.state.yolo_detection_service = None
     await groq_vision_service.close()
     application.state.groq_vision_service = None
@@ -32,8 +37,17 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=cors_allowed_origins(),
+    allow_credentials=False,
+    allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
+    allow_headers=["Accept", "Content-Type", "Authorization"],
+)
+
 app.include_router(detection_router)
 app.include_router(analysis_router)
+app.include_router(inventory_router)
 
 
 @app.get("/health", tags=["service"])
