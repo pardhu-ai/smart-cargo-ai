@@ -13,6 +13,8 @@ from detection.router import router as detection_router
 from detection.service import YoloDetectionService
 from inventory.router import router as inventory_router
 from inventory.service import InventoryService
+from optimization.router import router as optimization_router
+from optimization.service import OptimizationService
 
 
 @asynccontextmanager
@@ -24,7 +26,11 @@ async def lifespan(application: FastAPI) -> AsyncIterator[None]:
     groq_vision_service = GroqVisionService.from_environment()
     application.state.groq_vision_service = groq_vision_service
     application.state.inventory_service = InventoryService()
+    application.state.optimization_service = OptimizationService(
+        application.state.inventory_service
+    )
     yield
+    application.state.optimization_service = None
     application.state.inventory_service = None
     application.state.yolo_detection_service = None
     await groq_vision_service.close()
@@ -48,6 +54,7 @@ app.add_middleware(
 app.include_router(detection_router)
 app.include_router(analysis_router)
 app.include_router(inventory_router)
+app.include_router(optimization_router)
 
 
 @app.get("/health", tags=["service"])

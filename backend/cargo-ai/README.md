@@ -1,6 +1,6 @@
 # SmartCargo AI Service
 
-FastAPI service with health and model inventory endpoints, local YOLO26n carton inference, Groq Vision image analysis, and a combined cargo analysis workflow. Gemini requests, optimization, authentication, and database operations are not implemented.
+FastAPI service with health and model inventory endpoints, local YOLO26n carton inference, Groq Vision image analysis, a combined cargo analysis workflow, temporary inventory verification, and a conservative 3D packing heuristic. Authentication and database persistence are not implemented.
 
 ## Requirements
 
@@ -125,6 +125,29 @@ Dimension values must be finite, positive centimetres no greater than 1000. Face
 Confirmed sessions are immutable. The API validates confidence in `[0, 1]`, positive image dimensions up to 40 megapixels, ordered pixel coordinates within the image, matching detection counts, and a maximum of 500 cartons per session. Invalid request models return `422`; missing sessions/cartons return `404`; attempts to modify confirmed sessions or confirm sessions with incomplete review/dimensions return `409`.
 
 Because there is no authentication or persistence yet, the inventory store is in memory, is lost when the service restarts, and is not shared across multiple worker processes. The create request validates the submitted YOLO result but cannot cryptographically prove it came from this service; this phase is intended for the current frontend verification flow, not as an authenticated or durable source of record.
+
+### 3D bin-packing optimization
+
+`POST /api/v1/optimization/inventory/{inventory_id}/pack` accepts a JSON **container specification only**. For example:
+
+```json
+{
+  "internal_length_cm": 600,
+  "internal_width_cm": 240,
+  "internal_height_cm": 240,
+  "maximum_payload_weight_kg": 28000
+}
+```
+
+Cartons, their dimensions, and per-axis provenance are read from the server's inventory store. The session must be confirmed, and every carton must have verified review plus complete, verified dimensions. Client-supplied carton fields are rejected. Missing inventories return `404`; draft or unready inventories return `409` with carton-specific reason codes; malformed container specifications return `422`.
+
+The response contains `packing` (placements, unplaced cartons and reasons, volume utilization, optional payload usage, balanced score components, and a safety assessment) and `dimension_provenance` keyed by carton ID. Placements retain the verified dimensions in the original orientation; rotation is not attempted. The deterministic extreme-point heuristic is not globally optimal.
+
+The engine checks geometric bounds and collisions. Elevated placement is allowed only when the relevant support eligibility, load capacity, base support threshold, and carton weights are provided and validated. The current inventory schema does not store trusted carton weights or stacking properties, so the inventory-backed service supplies none: cartons can be placed on the floor, but elevated stacking is conservatively unavailable. Unknown support capacity is never treated as unlimited.
+
+If any placed carton weight is unknown, total payload usage is omitted (`payload_usage: null`) and payload compliance cannot be established. When weights are known, a configured payload limit is checked and usage is reported. `safety_assessment` is `partial_checks_only`; the result is a geometric planning aid, not a physical safety validation or shipping certification. The heuristic score balances carton count and volume utilization equally; it is not a guarantee of the best possible arrangement.
+
+Try the endpoint in Swagger at `http://127.0.0.1:8000/docs` after creating, dimensioning, verifying, and confirming an inventory.
 
 ## Test
 
