@@ -204,6 +204,39 @@ class OptimizationApiTests(unittest.TestCase):
         self.assertEqual(response.json()["packing"]["placed_cartons"], [])
         self.assertEqual(response.json()["dimension_provenance"], [])
 
+    def test_reopened_inventory_cannot_be_packed_until_reconfirmed(self) -> None:
+        inventory = self.create_inventory()
+        confirmed = self.make_confirmed(inventory["inventory_id"])
+        carton_id = confirmed["cartons"][0]["carton_id"]
+        mutation = self.client.patch(
+            f"/api/v1/inventory/sessions/{inventory['inventory_id']}/cartons/{carton_id}",
+            json={"class_name": "Updated carton"},
+        )
+        self.assertEqual(mutation.status_code, 200)
+        self.assertEqual(self.pack(inventory["inventory_id"]).status_code, 409)
+
+    def test_stale_snapshot_during_packing_is_rejected(self) -> None:
+        from unittest.mock import patch
+
+        inventory = self.create_inventory()
+        confirmed = self.make_confirmed(inventory["inventory_id"])
+        inventory_id = UUID(inventory["inventory_id"])
+        image_id = UUID(confirmed["primary_image_id"])
+        service = self.client.app.state.inventory_service
+        original_pack = __import__("optimization.service", fromlist=["pack_cartons"]).pack_cartons
+
+        def edit_during_pack(request):
+            service.add_carton_to_image(
+                inventory_id, image_id, __import__("inventory.schemas", fromlist=["AddCartonRequest"]).AddCartonRequest(class_name="Concurrent carton")
+            )
+            return original_pack(request)
+
+        with patch("optimization.service.pack_cartons", side_effect=edit_during_pack):
+            response = self.pack(str(inventory_id))
+
+        self.assertEqual(response.status_code, 409, response.text)
+        self.assertIn("changed while packing", response.json()["detail"])
+
 
 if __name__ == "__main__":
     unittest.main()

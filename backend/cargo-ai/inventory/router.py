@@ -20,16 +20,22 @@ from inventory.schemas import (
     AddCartonRequest,
     CalibrationReference,
     CartonFaceCorners,
+    CreateMultiImageInventoryRequest,
     CreateInventoryRequest,
     CartonRecord,
     FaceMeasurement,
     FaceMeasurementResponse,
     FaceCandidateSuggestion,
     FaceSuggestionResponse,
+    ImageScopedFaceMeasurementResponse,
+    ImageScopedFaceSuggestionResponse,
     InventorySession,
+    ImageDeletionResponse,
+    InventoryImageInput,
     ManualDimensionsRequest,
     PartialDimensionsRequest,
     ReferenceMarkerSuggestion,
+    UpdateImageMetadataRequest,
     UpdateCartonRequest,
 )
 from inventory.measurement import estimate_planar_face_dimensions
@@ -39,6 +45,8 @@ from inventory.service import (
     InventoryAlreadyConfirmed,
     InventoryNotFound,
     InventoryNotReady,
+    InventoryImageNotFound,
+    ImageHasCartons,
     InventoryService,
 )
 
@@ -70,13 +78,26 @@ def _raise_inventory_error(error: Exception) -> None:
         raise HTTPException(status_code=404, detail="Inventory session not found.") from error
     if isinstance(error, CartonNotFound):
         raise HTTPException(status_code=404, detail="Carton not found.") from error
+    if isinstance(error, InventoryImageNotFound):
+        raise HTTPException(status_code=404, detail="Inventory image not found.") from error
+    if isinstance(error, ImageHasCartons):
+        raise HTTPException(
+            status_code=409,
+            detail={
+                "message": "Image has associated cartons; explicitly request delete_cartons=true to cascade.",
+                "carton_ids": [str(carton_id) for carton_id in error.carton_ids],
+            },
+        ) from error
     if isinstance(error, CartonDimensionsMissing):
         raise HTTPException(
             status_code=409,
             detail="Complete carton dimensions must exist before partial editing or verification.",
         ) from error
     if isinstance(error, InventoryAlreadyConfirmed):
-        raise HTTPException(status_code=409, detail="Confirmed inventory cannot be modified.") from error
+        raise HTTPException(
+            status_code=409,
+            detail="This operation is not available while inventory is confirmed.",
+        ) from error
     if isinstance(error, InventoryNotReady):
         raise HTTPException(
             status_code=409,
@@ -91,6 +112,63 @@ def _raise_inventory_error(error: Exception) -> None:
     if isinstance(error, ValueError):
         raise HTTPException(status_code=422, detail=str(error)) from error
     raise error
+
+
+def _carton_image_context(
+    service: InventoryService,
+    inventory_id: UUID,
+    carton_id: UUID,
+    requested_image_id: UUID | None,
+):
+    """Resolve a carton against its true source image (or legacy session aliases)."""
+    try:
+        session = service.get(inventory_id)
+    except InventoryNotFound as error:
+        _raise_inventory_error(error)
+
+    if session.status != "draft":
+        raise HTTPException(status_code=409, detail="Confirmed inventory cannot be modified.")
+
+    if requested_image_id is not None:
+        try:
+            image = service.get_image(inventory_id, requested_image_id)
+        except InventoryImageNotFound as error:
+            _raise_inventory_error(error)
+        carton = next((item for item in session.cartons if item.carton_id == carton_id), None)
+        if carton is None:
+            raise HTTPException(status_code=404, detail="Carton not found.")
+        if carton.source_image_id != requested_image_id:
+            raise HTTPException(
+                status_code=409,
+                detail="Carton is not associated with the requested source image.",
+            )
+        image_width, image_height = image.image_width, image.image_height
+    else:
+        carton = next((item for item in session.cartons if item.carton_id == carton_id), None)
+        if carton is None:
+            raise HTTPException(status_code=404, detail="Carton not found.")
+        if carton.source_image_id is not None:
+            try:
+                image = service.get_image(inventory_id, carton.source_image_id)
+            except InventoryImageNotFound as error:
+                _raise_inventory_error(error)
+            image_width, image_height = image.image_width, image.image_height
+        else:
+            # Compatibility for session/carton records created before image IDs.
+            image_width, image_height = session.image_width, session.image_height
+
+    if carton.source != "yolo" or carton.bounding_box is None:
+        raise HTTPException(
+            status_code=409,
+            detail="Face operations require a YOLO carton with a bounding box.",
+        )
+    box = carton.bounding_box
+    if box.x1 < 0 or box.y1 < 0 or box.x2 > image_width or box.y2 > image_height:
+        raise HTTPException(
+            status_code=422,
+            detail="The carton bounding box does not fit its associated source image.",
+        )
+    return session, carton, image_width, image_height
 
 
 def _candidate_points(
@@ -141,47 +219,33 @@ def _candidate_points(
         return None, "invalid_corner_geometry"
 
 
-@router.post(
-    "/sessions/{inventory_id}/cartons/{carton_id}/faces/suggest",
-    response_model=FaceSuggestionResponse,
-)
-async def suggest_carton_faces(
+async def _suggest_carton_faces_impl(
     inventory_id: UUID,
     carton_id: UUID,
     request: Request,
     file: UploadFile = File(...),
-) -> FaceSuggestionResponse:
+    *,
+    image_id: UUID | None,
+) -> FaceSuggestionResponse | ImageScopedFaceSuggestionResponse:
     """Suggest visible face and possible reference-marker corners without measuring."""
     service = _service(request)
-    try:
-        session = service.get(inventory_id)
-    except InventoryNotFound as error:
-        _raise_inventory_error(error)
-
-    if session.status != "draft":
-        raise HTTPException(status_code=409, detail="Confirmed inventory cannot be modified.")
-    carton = next((item for item in session.cartons if item.carton_id == carton_id), None)
-    if carton is None:
-        raise HTTPException(status_code=404, detail="Carton not found.")
-    if carton.source != "yolo" or carton.bounding_box is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Face suggestions require a YOLO carton with a bounding box.",
-        )
+    _, carton, expected_width, expected_height = _carton_image_context(
+        service, inventory_id, carton_id, image_id
+    )
 
     image = await decode_uploaded_image(file)
     image_height, image_width = image.shape[:2]
-    if image_width != session.image_width or image_height != session.image_height:
+    if image_width != expected_width or image_height != expected_height:
         raise HTTPException(
             status_code=409,
-            detail="Uploaded image dimensions do not match the inventory source image.",
+            detail="Uploaded image dimensions do not match the selected source image.",
         )
     try:
         carton_crop, crop_bounds = crop_carton_image(
             image,
             carton.bounding_box,
-            expected_image_width=session.image_width,
-            expected_image_height=session.image_height,
+            expected_image_width=expected_width,
+            expected_image_height=expected_height,
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail="The selected carton crop is invalid.") from error
@@ -277,7 +341,7 @@ async def suggest_carton_faces(
         limitations.append(
             "One or more candidate corner sets failed server-side geometry or carton-box validation and were withheld."
         )
-    return FaceSuggestionResponse(
+    response_fields = dict(
         status="suggestions_ready",
         carton_id=carton_id,
         image_width=image_width,
@@ -286,6 +350,42 @@ async def suggest_carton_faces(
         face_candidates=face_candidates,
         reference_candidates=reference_candidates,
         limitations=limitations,
+    )
+    if image_id is not None:
+        return ImageScopedFaceSuggestionResponse(**response_fields, image_id=image_id)
+    return FaceSuggestionResponse(**response_fields)
+
+
+@router.post(
+    "/sessions/{inventory_id}/cartons/{carton_id}/faces/suggest",
+    response_model=FaceSuggestionResponse,
+)
+async def suggest_carton_faces(
+    inventory_id: UUID,
+    carton_id: UUID,
+    request: Request,
+    file: UploadFile = File(...),
+) -> FaceSuggestionResponse:
+    """Legacy route; source image is resolved from the selected carton."""
+    return await _suggest_carton_faces_impl(
+        inventory_id, carton_id, request, file, image_id=None
+    )
+
+
+@router.post(
+    "/sessions/{inventory_id}/images/{image_id}/cartons/{carton_id}/faces/suggest",
+    response_model=ImageScopedFaceSuggestionResponse,
+)
+async def suggest_carton_faces_for_image(
+    inventory_id: UUID,
+    image_id: UUID,
+    carton_id: UUID,
+    request: Request,
+    file: UploadFile = File(...),
+) -> ImageScopedFaceSuggestionResponse:
+    """Suggest visible faces using the specified carton source image."""
+    return await _suggest_carton_faces_impl(
+        inventory_id, carton_id, request, file, image_id=image_id
     )
 
 
@@ -298,11 +398,100 @@ def create_inventory(
     return _service(request).create(body)
 
 
+@router.post("/sessions/batch", response_model=InventorySession, status_code=status.HTTP_201_CREATED)
+def create_inventory_batch(
+    body: CreateMultiImageInventoryRequest,
+    request: Request,
+) -> InventorySession:
+    """Create one inventory session from multiple independent YOLO results."""
+    try:
+        return _service(request).create_multi(body)
+    except ValueError as error:
+        _raise_inventory_error(error)
+
+
 @router.get("/sessions/{inventory_id}", response_model=InventorySession)
 def get_inventory(inventory_id: UUID, request: Request) -> InventorySession:
     try:
         return _service(request).get(inventory_id)
-    except (InventoryNotFound, CartonNotFound) as error:
+    except (InventoryNotFound, CartonNotFound, InventoryImageNotFound) as error:
+        _raise_inventory_error(error)
+
+
+@router.post(
+    "/sessions/{inventory_id}/images",
+    response_model=InventorySession,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_inventory_image(
+    inventory_id: UUID,
+    body: InventoryImageInput,
+    request: Request,
+) -> InventorySession:
+    try:
+        return _service(request).add_image(inventory_id, body)
+    except (InventoryNotFound, InventoryAlreadyConfirmed, ValueError) as error:
+        _raise_inventory_error(error)
+
+
+@router.patch("/sessions/{inventory_id}/images/{image_id}", response_model=InventorySession)
+def update_inventory_image(
+    inventory_id: UUID,
+    image_id: UUID,
+    body: UpdateImageMetadataRequest,
+    request: Request,
+) -> InventorySession:
+    try:
+        return _service(request).update_image_metadata(inventory_id, image_id, body)
+    except (InventoryNotFound, InventoryImageNotFound, InventoryAlreadyConfirmed) as error:
+        _raise_inventory_error(error)
+
+
+@router.delete(
+    "/sessions/{inventory_id}/images/{image_id}",
+    response_model=ImageDeletionResponse,
+)
+def remove_inventory_image(
+    inventory_id: UUID,
+    image_id: UUID,
+    request: Request,
+    delete_cartons: bool = False,
+) -> ImageDeletionResponse:
+    """Delete an image; associated cartons require explicit cascade consent."""
+    try:
+        return _service(request).remove_image(
+            inventory_id,
+            image_id,
+            delete_cartons=delete_cartons,
+        )
+    except (
+        InventoryNotFound,
+        InventoryImageNotFound,
+        InventoryAlreadyConfirmed,
+        ImageHasCartons,
+    ) as error:
+        _raise_inventory_error(error)
+
+
+@router.post(
+    "/sessions/{inventory_id}/images/{image_id}/cartons",
+    response_model=InventorySession,
+    status_code=status.HTTP_201_CREATED,
+)
+def add_carton_to_image(
+    inventory_id: UUID,
+    image_id: UUID,
+    body: AddCartonRequest,
+    request: Request,
+) -> InventorySession:
+    try:
+        return _service(request).add_carton_to_image(inventory_id, image_id, body)
+    except (
+        InventoryNotFound,
+        InventoryImageNotFound,
+        InventoryAlreadyConfirmed,
+        ValueError,
+    ) as error:
         _raise_inventory_error(error)
 
 
@@ -395,11 +584,7 @@ def verify_dimensions(
         _raise_inventory_error(error)
 
 
-@router.post(
-    "/sessions/{inventory_id}/cartons/{carton_id}/dimensions/measure-face",
-    response_model=FaceMeasurementResponse,
-)
-async def measure_carton_face(
+async def _measure_carton_face_impl(
     inventory_id: UUID,
     carton_id: UUID,
     request: Request,
@@ -407,7 +592,9 @@ async def measure_carton_face(
     calibration: str = Form(...),
     carton_face: str = Form(...),
     user_confirmed: bool = Form(...),
-) -> FaceMeasurementResponse:
+    *,
+    image_id: UUID | None,
+) -> FaceMeasurementResponse | ImageScopedFaceMeasurementResponse:
     """Estimate the two dimensions of one declared coplanar carton face."""
     if not user_confirmed:
         raise HTTPException(
@@ -415,28 +602,16 @@ async def measure_carton_face(
             detail="Review and explicitly confirm the carton face corners before measurement.",
         )
     service = _service(request)
-    try:
-        session = service.get(inventory_id)
-    except InventoryNotFound as error:
-        _raise_inventory_error(error)
-
-    if session.status == "confirmed":
-        raise HTTPException(status_code=409, detail="Confirmed inventory cannot be modified.")
-    carton = next((item for item in session.cartons if item.carton_id == carton_id), None)
-    if carton is None:
-        raise HTTPException(status_code=404, detail="Carton not found.")
-    if carton.source != "yolo" or carton.bounding_box is None:
-        raise HTTPException(
-            status_code=409,
-            detail="Face measurement currently requires a YOLO carton with a bounding box.",
-        )
+    _, carton, expected_width, expected_height = _carton_image_context(
+        service, inventory_id, carton_id, image_id
+    )
 
     image = await decode_uploaded_image(file)
     image_height, image_width = image.shape[:2]
-    if image_width != session.image_width or image_height != session.image_height:
+    if image_width != expected_width or image_height != expected_height:
         raise HTTPException(
             status_code=409,
-            detail="Uploaded image dimensions do not match the inventory source image.",
+            detail="Uploaded image dimensions do not match the selected source image.",
         )
 
     try:
@@ -473,8 +648,8 @@ async def measure_carton_face(
         carton_crop, crop_coordinates = crop_carton_image(
             image,
             box,
-            expected_image_width=session.image_width,
-            expected_image_height=session.image_height,
+            expected_image_width=expected_width,
+            expected_image_height=expected_height,
         )
     except ValueError as error:
         raise HTTPException(status_code=422, detail="The selected carton crop is invalid.") from error
@@ -504,7 +679,7 @@ async def measure_carton_face(
     }
 
     if result.status != "estimated":
-        return FaceMeasurementResponse(
+        response_fields = dict(
             status="insufficient_information",
             carton_id=carton_id,
             face_measurement=None,
@@ -512,8 +687,11 @@ async def measure_carton_face(
             limitations=FACE_MEASUREMENT_LIMITATIONS,
             reason_code=result.reason_code,
         )
+        if image_id is not None:
+            return ImageScopedFaceMeasurementResponse(**response_fields, image_id=image_id)
+        return FaceMeasurementResponse(**response_fields)
 
-    return FaceMeasurementResponse(
+    response_fields = dict(
         status="face_measured",
         carton_id=carton_id,
         face_measurement=FaceMeasurement(
@@ -525,6 +703,62 @@ async def measure_carton_face(
         ),
         calibration_evidence=evidence,
         limitations=FACE_MEASUREMENT_LIMITATIONS,
+    )
+    if image_id is not None:
+        return ImageScopedFaceMeasurementResponse(**response_fields, image_id=image_id)
+    return FaceMeasurementResponse(**response_fields)
+
+
+@router.post(
+    "/sessions/{inventory_id}/cartons/{carton_id}/dimensions/measure-face",
+    response_model=FaceMeasurementResponse,
+)
+async def measure_carton_face(
+    inventory_id: UUID,
+    carton_id: UUID,
+    request: Request,
+    file: UploadFile = File(...),
+    calibration: str = Form(...),
+    carton_face: str = Form(...),
+    user_confirmed: bool = Form(...),
+) -> FaceMeasurementResponse:
+    """Legacy route; source image is resolved from the selected carton."""
+    return await _measure_carton_face_impl(
+        inventory_id,
+        carton_id,
+        request,
+        file,
+        calibration,
+        carton_face,
+        user_confirmed,
+        image_id=None,
+    )
+
+
+@router.post(
+    "/sessions/{inventory_id}/images/{image_id}/cartons/{carton_id}/dimensions/measure-face",
+    response_model=ImageScopedFaceMeasurementResponse,
+)
+async def measure_carton_face_for_image(
+    inventory_id: UUID,
+    image_id: UUID,
+    carton_id: UUID,
+    request: Request,
+    file: UploadFile = File(...),
+    calibration: str = Form(...),
+    carton_face: str = Form(...),
+    user_confirmed: bool = Form(...),
+) -> ImageScopedFaceMeasurementResponse:
+    """Measure a selected face in the specified carton source image."""
+    return await _measure_carton_face_impl(
+        inventory_id,
+        carton_id,
+        request,
+        file,
+        calibration,
+        carton_face,
+        user_confirmed,
+        image_id=image_id,
     )
 
 

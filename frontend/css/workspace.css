@@ -1,0 +1,67 @@
+.workspace-page { min-height: 100vh; }
+.workspace-header { position: sticky; top: 0; z-index: 20; border-bottom: 1px solid var(--line); background: color-mix(in srgb, var(--page) 94%, transparent); backdrop-filter: blur(16px); }
+.workspace-header .navbar { min-height: 72px; }
+.workspace-header .nav-link { padding-inline: .75rem; }
+.workspace-header .nav-link.active { color: var(--blue-strong); font-weight: 650; }
+.workspace-header-actions { display: flex; align-items: center; gap: .65rem; }
+.workspace-new-action { padding: .62rem 1rem; border-radius: 999px; font-size: .9rem; font-weight: 600; }
+.workspace-profile { display: inline-flex; align-items: center; gap: .55rem; margin-left: 1rem; color: var(--text); font-size: .9rem; font-weight: 600; text-decoration: none; }
+.workspace-profile:hover { color: var(--blue); }
+.profile-avatar { display: grid; width: 36px; height: 36px; place-items: center; border: 1px solid var(--line); border-radius: 50%; background: var(--surface-soft); color: var(--blue-strong); }
+.workspace-mobile-action { margin: .7rem 0 .3rem; padding: .7rem 1rem; border-radius: .8rem; font-weight: 600; }
+.workspace-main { max-width: 1160px; padding-top: clamp(2rem, 5vw, 3.8rem); padding-bottom: 4.5rem; }
+.welcome-panel { display: flex; align-items: center; justify-content: space-between; gap: 2rem; padding: clamp(1.5rem, 4vw, 2.6rem); border: 1px solid var(--line); border-radius: 1.4rem; background: var(--surface); box-shadow: var(--shadow); }
+.welcome-panel .eyebrow, .section-title-row .eyebrow { margin-bottom: .75rem; }
+.welcome-panel h1 { margin: 0; font-size: clamp(1.8rem, 4vw, 2.65rem); font-weight: 720; letter-spacing: -.05em; }
+.welcome-copy { max-width: 640px; margin: .7rem 0 0; color: var(--muted); line-height: 1.65; }
+.workspace-primary-action { flex: 0 0 auto; padding: .8rem 1.15rem; border-radius: 999px; font-weight: 600; }
+.summary-section, .inventories-section, .workflow-section { margin-top: clamp(2.8rem, 6vw, 4.2rem); }
+.section-title-row { display: flex; align-items: end; justify-content: space-between; gap: 1rem; margin-bottom: 1rem; }
+.section-title-row h2 { margin: 0; font-size: clamp(1.45rem, 3vw, 1.9rem); font-weight: 700; letter-spacing: -.035em; }
+.demo-badge { padding: .4rem .7rem; border: 1px solid var(--line); border-radius: 999px; background: var(--surface); color: var(--muted); font-size: .78rem; font-weight: 650; white-space: nowrap; }
+.demo-disclaimer { margin: 0 0 1rem; color: var(--muted); font-size: .88rem; }
+.summary-card { position: relative; min-height: 155px; height: 100%; padding: 1.2rem; border: 1px solid var(--line); border-radius: 1.1rem; background: var(--surface); box-shadow: var(--shadow); }
+.summary-icon { display: grid; width: 36px; height: 36px; place-items: center; border-radius: .8rem; background: var(--blue-soft); color: var(--blue-strong); font-size: 1.2rem; font-weight: 700; }
+.summary-label { margin: 1rem 0 .25rem; color: var(--muted); font-size: .88rem; line-height: 1.4; }
+.summary-value { margin: 0; color: var(--text); font-size: 1.65rem; font-weight: 700; letter-spacing: -.04em; }
+.summary-value span { color: var(--muted); font-size: .72rem; font-weight: 600; letter-spacing: 0; }
+.empty-state { display: flex; min-height: 300px; flex-direction: column; align-items: center; justify-content: center; padding: 2rem; border: 1px dashed var(--line); border-radius: 1.25rem; background: var(--surface); text-align: center; }
+.empty-state-icon { display: grid; width: 64px; height: 64px; place-items: center; margin-bottom: 1rem; border-radius: 1.1rem; background: var(--blue-soft); color: var(--blue); }
+.empty-state-icon svg { width: 38px; height: 38px; }
+.empty-state h3 { margin: 0; font-size: 1.2rem; font-weight: 700; }
+.empty-state > p:not(.empty-state-note) { max-width: 470px; margin: .55rem 0 1.1rem; color: var(--muted); line-height: 1.6; }
+.empty-state .btn { padding: .72rem 1.1rem; border-radius: 999px; font-weight: 600; }
+.empty-state-note { margin: .85rem 0 0; color: var(--muted); font-size: .8rem; }
+.workflow-section { padding: clamp(1.4rem, 4vw, 2.3rem); border: 1px solid var(--line); border-radius: 1.3rem; background: var(--surface-soft); }
+.workflow-list { display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: .8rem; margin: 1.3rem 0 0; padding: 0; list-style: none; }
+.workflow-step { min-width: 0; padding: 1.1rem; border: 1px solid var(--line); border-radius: 1rem; background: var(--surface); }
+.workflow-number { display: grid; width: 34px; height: 34px; place-items: center; margin-bottom: 1rem; border-radius: 50%; background: var(--blue-soft); color: var(--blue-strong); font-size: .78rem; font-weight: 700; }
+.workflow-step h3 { margin: 0; font-size: .96rem; font-weight: 700; line-height: 1.35; }
+.workflow-step p { margin: .45rem 0 0; color: var(--muted); font-size: .82rem; line-height: 1.55; }
+.workflow-note { margin: 1rem 0 0; color: var(--muted); font-size: .84rem; line-height: 1.5; }
+.workspace-footer { margin-top: 0; }
+
+@media (max-width: 991.98px) {
+  .workspace-header .navbar-collapse { padding: .65rem 0 1rem; }
+  .workspace-header .navbar-nav { align-items: stretch !important; }
+  .workspace-header .nav-link { padding: .65rem .25rem; }
+  .workspace-profile { margin: .5rem 0; }
+  .workflow-list { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+
+@media (max-width: 575.98px) {
+  .workspace-header .navbar { min-height: 66px; }
+  .workspace-header .brand-mark { font-size: 1.3rem; }
+  .workspace-header .theme-toggle, .workspace-header .navbar-toggler { width: 38px; height: 38px; }
+  .workspace-header-actions { gap: .45rem; }
+  .workspace-main { padding-top: 1.4rem; }
+  .welcome-panel { align-items: stretch; flex-direction: column; gap: 1.2rem; border-radius: 1.1rem; }
+  .workspace-primary-action { align-self: flex-start; }
+  .section-title-row { align-items: flex-start; }
+  .section-title-row > .small { max-width: 42%; text-align: right; }
+  .summary-card { min-height: 145px; padding: 1rem; }
+  .summary-label { font-size: .82rem; }
+  .workflow-list { grid-template-columns: 1fr; }
+  .workflow-step { display: grid; grid-template-columns: 34px 1fr; gap: .8rem; }
+  .workflow-number { margin-bottom: 0; }
+}

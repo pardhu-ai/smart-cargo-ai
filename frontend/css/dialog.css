@@ -1,0 +1,47 @@
+.smartcargo-dialog {
+  width: min(92vw, 520px);
+  max-width: none;
+  max-height: min(86vh, 760px);
+  padding: 0;
+  overflow: visible;
+  border: 1px solid var(--line);
+  border-radius: 1.15rem;
+  background: var(--surface);
+  color: var(--text);
+  box-shadow: 0 1.5rem 4rem rgb(10 25 45 / 25%);
+  opacity: 0;
+  transform: translateY(.5rem) scale(.97);
+  transition: opacity .18s ease, transform .18s cubic-bezier(.2,.75,.25,1);
+}
+.smartcargo-dialog[open] { display: block; }
+.smartcargo-dialog[data-state="open"] { opacity: 1; transform: translateY(0) scale(1); }
+.smartcargo-dialog[data-state="closing"] { opacity: 0; transform: translateY(.35rem) scale(.98); }
+.smartcargo-dialog::backdrop { background: rgb(8 17 31 / 0); transition: background-color .18s ease; }
+.smartcargo-dialog[data-state="open"]::backdrop { background: rgb(8 17 31 / 58%); }
+.smartcargo-dialog[data-state="closing"]::backdrop { background: rgb(8 17 31 / 0); }
+.smartcargo-dialog-panel { padding: clamp(1.1rem, 4vw, 1.55rem); }
+.smartcargo-dialog-heading { display: flex; align-items: center; gap: .75rem; margin-bottom: .65rem; }
+.smartcargo-dialog-icon { display: grid; width: 2.35rem; height: 2.35rem; flex: 0 0 auto; place-items: center; border-radius: 50%; background: var(--blue-soft); color: var(--blue-strong); font-weight: 800; }
+.smartcargo-dialog[data-tone="warning"] .smartcargo-dialog-icon { background: color-mix(in srgb, #c1811b 15%, var(--surface)); color: #99600a; }
+.smartcargo-dialog[data-tone="danger"] .smartcargo-dialog-icon { background: color-mix(in srgb, #b42318 12%, var(--surface)); color: #b42318; }
+.smartcargo-dialog[data-tone="success"] .smartcargo-dialog-icon { background: color-mix(in srgb, #16834a 12%, var(--surface)); color: #16834a; }
+.smartcargo-dialog-title { margin: 0; color: var(--text); font-size: clamp(1.05rem, 4vw, 1.25rem); font-weight: 720; letter-spacing: -.02em; }
+.smartcargo-dialog-message { margin: 0; color: var(--muted); font-size: .92rem; line-height: 1.6; overflow-wrap: anywhere; }
+.smartcargo-dialog-details { display: grid; max-height: min(36vh, 320px); gap: .4rem; overflow-y: auto; margin: .85rem 0 0; padding-left: 1.2rem; color: var(--text); font-size: .86rem; line-height: 1.5; }
+.smartcargo-dialog-details[hidden] { display: none; }
+.smartcargo-dialog-actions { display: flex; justify-content: flex-end; flex-wrap: wrap; gap: .55rem; margin-top: 1.25rem; }
+.smartcargo-dialog-actions .btn { min-height: 42px; padding: .55rem .9rem; border-radius: 999px; font-weight: 650; }
+.smartcargo-dialog-confirm[data-danger="true"] { --bs-btn-bg: #b42318; --bs-btn-border-color: #b42318; --bs-btn-hover-bg: #921d15; --bs-btn-hover-border-color: #921d15; }
+.smartcargo-dialog :is(button, [tabindex]):focus-visible { outline: 3px solid var(--blue-strong); outline-offset: 3px; }
+[data-theme="dark"] .smartcargo-dialog { border-color: #526a86; box-shadow: 0 1.5rem 4rem rgb(0 0 0 / 46%); }
+[data-theme="dark"] .smartcargo-dialog[data-tone="danger"] .smartcargo-dialog-icon { color: #ffb4a9; }
+[data-theme="dark"] .smartcargo-dialog[data-tone="warning"] .smartcargo-dialog-icon { color: #ffd176; }
+[data-theme="dark"] .smartcargo-dialog[data-tone="success"] .smartcargo-dialog-icon { color: #75d6a0; }
+@media (max-width: 575.98px) {
+  .smartcargo-dialog { width: calc(100vw - 2rem); }
+  .smartcargo-dialog-actions { align-items: stretch; flex-direction: column-reverse; }
+  .smartcargo-dialog-actions .btn { width: 100%; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .smartcargo-dialog, .smartcargo-dialog::backdrop { transition-duration: .01ms; }
+}

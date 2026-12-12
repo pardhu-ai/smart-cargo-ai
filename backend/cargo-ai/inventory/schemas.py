@@ -3,11 +3,12 @@
 from typing import Annotated, Literal
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, model_validator
+from pydantic import BaseModel, ConfigDict, Field, FiniteFloat, StringConstraints, computed_field, model_validator
 
 from detection.uploads import MAX_IMAGE_PIXELS
 
 MAX_CARTONS_PER_INVENTORY = 500
+MAX_IMAGES_PER_INVENTORY = 50
 MAX_DIMENSION_CM = 1000.0
 ClassName = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
 Confidence = Annotated[FiniteFloat, Field(ge=0.0, le=1.0)]
@@ -154,6 +155,12 @@ class FaceMeasurementResponse(InventorySchema):
     reason_code: str | None = None
 
 
+class ImageScopedFaceMeasurementResponse(FaceMeasurementResponse):
+    """Face measurement response tied to the exact inventory image."""
+
+    image_id: UUID
+
+
 class FaceCandidateSuggestion(InventorySchema):
     candidate_id: str
     face_type: Literal["front", "side", "top", "unknown"]
@@ -186,6 +193,12 @@ class FaceSuggestionResponse(InventorySchema):
     limitations: list[str]
 
 
+class ImageScopedFaceSuggestionResponse(FaceSuggestionResponse):
+    """Face suggestions tied to the exact inventory image."""
+
+    image_id: UUID
+
+
 class SourceDetection(InventorySchema):
     class_name: ClassName
     confidence: Confidence
@@ -211,6 +224,33 @@ class SourceDetectionResult(InventorySchema):
             box = detection.bounding_box
             if box.x2 > self.image_width or box.y2 > self.image_height:
                 raise ValueError("Bounding box must fit within the source image")
+        return self
+
+
+class InventoryImageInput(InventorySchema):
+    """One independently processed source image and its YOLO result."""
+
+    original_filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    source_detection: SourceDetectionResult
+
+
+class CreateMultiImageInventoryRequest(InventorySchema):
+    """Input for creating one session from one or more independent images."""
+
+    images: list[InventoryImageInput] = Field(min_length=1, max_length=MAX_IMAGES_PER_INVENTORY)
+
+
+class UpdateImageMetadataRequest(InventorySchema):
+    """Editable display metadata only; image geometry/model data are immutable."""
+
+    original_filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)] | None = None
+
+    @model_validator(mode="after")
+    def require_metadata_update(self) -> "UpdateImageMetadataRequest":
+        if not self.model_fields_set:
+            raise ValueError("At least one image metadata field is required")
+        if self.original_filename is None:
+            raise ValueError("original_filename cannot be null")
         return self
 
 
@@ -338,6 +378,8 @@ class CartonRecord(InventorySchema):
     original_detection: OriginalDetection | None
     review_status: Literal["pending", "verified"]
     dimensions: PhysicalDimensions | None = None
+    # Optional only for legacy records created before multi-image support.
+    source_image_id: UUID | None = None
 
     @model_validator(mode="after")
     def validate_source_fields(self) -> "CartonRecord":
@@ -349,23 +391,97 @@ class CartonRecord(InventorySchema):
         return self
 
 
+class InventoryImageRecord(InventorySchema):
+    """Immutable source-image metadata; image bytes remain outside the backend."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    image_id: UUID
+    original_filename: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=255)]
+    image_width: int = Field(gt=0)
+    image_height: int = Field(gt=0)
+    model_name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=80)]
+    inference_time_ms: FiniteFloat | None = Field(default=None, ge=0)
+    # Derived by InventorySession validation/service refresh, never accepted as
+    # authoritative input when a session is constructed.
+    carton_count: int = Field(default=0, ge=0, le=MAX_CARTONS_PER_INVENTORY)
+
+    @model_validator(mode="after")
+    def validate_image_pixel_limit(self) -> "InventoryImageRecord":
+        if self.image_width * self.image_height > MAX_IMAGE_PIXELS:
+            raise ValueError("Image dimensions exceed the 40 megapixel limit")
+        return self
+
+
 class InventorySession(InventorySchema):
     inventory_id: UUID
     status: Literal["draft", "confirmed"]
+    revision: int = Field(default=0, ge=0)
+    confirmed_revision: int | None = Field(default=None, ge=0)
     model_name: str
     image_width: int
     image_height: int
     carton_count: int = Field(ge=0, le=MAX_CARTONS_PER_INVENTORY)
     cartons: list[CartonRecord] = Field(max_length=MAX_CARTONS_PER_INVENTORY)
+    images: list[InventoryImageRecord] = Field(default_factory=list)
+    primary_image_id: UUID | None = None
+
+    @computed_field
+    @property
+    def image_count(self) -> int:
+        """Number of source images currently associated with the session."""
+        return len(self.images)
 
     @model_validator(mode="after")
     def validate_carton_count_and_ids(self) -> "InventorySession":
+        if len(self.images) > MAX_IMAGES_PER_INVENTORY:
+            raise ValueError(f"Inventory cannot contain more than {MAX_IMAGES_PER_INVENTORY} images")
         if self.carton_count != len(self.cartons):
             raise ValueError("carton_count must match cartons length")
+        if self.status == "confirmed" and self.confirmed_revision != self.revision:
+            raise ValueError("A confirmed inventory must be confirmed at its current revision")
         carton_ids = [carton.carton_id for carton in self.cartons]
         if len(set(carton_ids)) != len(carton_ids):
             raise ValueError("carton IDs must be unique within an inventory")
+
+        image_ids = [image.image_id for image in self.images]
+        if len(set(image_ids)) != len(image_ids):
+            raise ValueError("image IDs must be unique within an inventory")
+        if self.images:
+            if self.primary_image_id is None or self.primary_image_id not in set(image_ids):
+                raise ValueError("primary_image_id must reference an image in the inventory")
+            primary = next(image for image in self.images if image.image_id == self.primary_image_id)
+            if (self.model_name, self.image_width, self.image_height) != (
+                primary.model_name, primary.image_width, primary.image_height
+            ):
+                raise ValueError("Legacy image fields must match the primary image")
+            image_id_set = set(image_ids)
+            counts = {image_id: 0 for image_id in image_ids}
+            for carton in self.cartons:
+                if carton.source_image_id is None or carton.source_image_id not in image_id_set:
+                    raise ValueError("Every carton in a multi-image inventory must reference an existing image")
+                counts[carton.source_image_id] += 1
+                source_image = next(image for image in self.images if image.image_id == carton.source_image_id)
+                if carton.bounding_box is not None and (
+                    carton.bounding_box.x2 > source_image.image_width
+                    or carton.bounding_box.y2 > source_image.image_height
+                ):
+                    raise ValueError("Carton bounding box must fit its source image")
+            object.__setattr__(self, "images", [
+                image.model_copy(update={"carton_count": counts[image.image_id]})
+                for image in self.images
+            ])
+        elif self.primary_image_id is not None:
+            raise ValueError("primary_image_id cannot be set when the legacy session has no image records")
         return self
+
+
+class ImageDeletionResponse(InventorySchema):
+    """Outcome of a safe image removal and any explicitly cascaded cartons."""
+
+    deleted_image_id: UUID
+    deleted_carton_ids: list[UUID]
+    inventory: InventorySession
 
 
 class CreateInventoryRequest(InventorySchema):
@@ -377,6 +493,7 @@ class CreateInventoryRequest(InventorySchema):
 class AddCartonRequest(InventorySchema):
     class_name: ClassName = "Carton"
     bounding_box: BoundingBox | None = None
+    source_image_id: UUID | None = None
 
 
 class UpdateCartonRequest(InventorySchema):

@@ -450,7 +450,7 @@ class InventoryApiTests(unittest.TestCase):
         self.assertEqual(self.client.patch(path, json={"length": None}).status_code, 422)
         self.assertEqual(self.client.patch(path, json={"length": 20}).status_code, 409)
 
-    def test_partial_dimension_patch_rejects_confirmed_inventory(self) -> None:
+    def test_partial_dimension_patch_reopens_confirmed_inventory(self) -> None:
         created = self.create_inventory().json()
         inventory_id = created["inventory_id"]
         inventory_url = f"/api/v1/inventory/sessions/{inventory_id}"
@@ -462,7 +462,11 @@ class InventoryApiTests(unittest.TestCase):
             f"{inventory_url}/cartons/{carton_id}/dimensions", json={"length": 20}
         )
 
-        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.status_code, 200, response.text)
+        session = self.client.get(inventory_url).json()
+        self.assertEqual(session["status"], "draft")
+        self.assertIsNone(session["confirmed_revision"])
+        self.assertGreater(session["revision"], 0)
 
     def test_manual_dimensions_returns_404_for_missing_inventory_or_carton(self) -> None:
         created = self.create_inventory().json()
@@ -500,7 +504,7 @@ class InventoryApiTests(unittest.TestCase):
                 )
                 self.assertEqual(response.status_code, 422)
 
-    def test_manual_dimensions_reject_update_after_inventory_confirmation(self) -> None:
+    def test_manual_dimensions_update_reopens_confirmed_inventory(self) -> None:
         created = self.create_inventory().json()
         inventory_id = created["inventory_id"]
         session_url = f"/api/v1/inventory/sessions/{inventory_id}"
@@ -511,7 +515,10 @@ class InventoryApiTests(unittest.TestCase):
         response = self.put_dimensions(inventory_id, carton_id)
 
         self.assertEqual(confirmed.status_code, 200, confirmed.text)
-        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.status_code, 200, response.text)
+        session = self.client.get(session_url).json()
+        self.assertEqual(session["status"], "draft")
+        self.assertEqual(response.json()["dimensions"]["verification_status"], "pending")
 
     def test_verify_manual_dimensions_preserves_carton_review_and_detection(self) -> None:
         created = self.create_inventory().json()
@@ -612,7 +619,7 @@ class InventoryApiTests(unittest.TestCase):
         self.assertEqual(missing_inventory.status_code, 404)
         self.assertEqual(missing_carton.status_code, 404)
 
-    def test_verify_dimensions_rejects_confirmed_inventory(self) -> None:
+    def test_verify_dimensions_reopens_confirmed_inventory(self) -> None:
         created = self.create_inventory().json()
         inventory_id = created["inventory_id"]
         inventory_url = f"/api/v1/inventory/sessions/{inventory_id}"
@@ -624,7 +631,8 @@ class InventoryApiTests(unittest.TestCase):
             f"{inventory_url}/cartons/{carton_id}/dimensions/verify"
         )
 
-        self.assertEqual(response.status_code, 409)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(self.client.get(inventory_url).json()["status"], "draft")
 
     def test_manual_and_edited_boxes_must_fit_image(self) -> None:
         created = self.create_inventory().json()
@@ -652,6 +660,38 @@ class InventoryApiTests(unittest.TestCase):
         self.assertEqual(removed.status_code, 204)
         self.assertEqual(retrieved.json()["carton_count"], 1)
         self.assertNotIn(carton_id, [item["carton_id"] for item in retrieved.json()["cartons"]])
+
+    def test_remove_carton_invalidates_verification_only_for_its_source_image(self) -> None:
+        batch = self.client.post(
+            "/api/v1/inventory/sessions/batch",
+            json={
+                "images": [
+                    {"original_filename": "front.jpg", **source_detection_payload()},
+                    {"original_filename": "side.jpg", **source_detection_payload()},
+                ]
+            },
+        )
+        self.assertEqual(batch.status_code, 201, batch.text)
+        inventory = batch.json()
+        image_ids = [image["image_id"] for image in inventory["images"]]
+        image_one_cartons = [carton for carton in inventory["cartons"] if carton["source_image_id"] == image_ids[0]]
+        image_two_cartons = [carton for carton in inventory["cartons"] if carton["source_image_id"] == image_ids[1]]
+        for carton in inventory["cartons"]:
+            self.make_carton_confirmable(inventory["inventory_id"], carton["carton_id"])
+
+        removed = self.client.delete(
+            f"/api/v1/inventory/sessions/{inventory['inventory_id']}/cartons/{image_one_cartons[0]['carton_id']}"
+        )
+        self.assertEqual(removed.status_code, 204)
+        refreshed = self.client.get(f"/api/v1/inventory/sessions/{inventory['inventory_id']}").json()
+        by_id = {carton["carton_id"]: carton for carton in refreshed["cartons"]}
+
+        remaining_image_one = by_id[image_one_cartons[1]["carton_id"]]
+        self.assertEqual(remaining_image_one["review_status"], "pending")
+        self.assertEqual(remaining_image_one["dimensions"]["verification_status"], "pending")
+        for carton in image_two_cartons:
+            self.assertEqual(by_id[carton["carton_id"]]["review_status"], "verified")
+            self.assertEqual(by_id[carton["carton_id"]]["dimensions"]["verification_status"], "verified")
 
     def test_review_only_confirmation_is_rejected_and_strict_requirements_are_enforced(self) -> None:
         created = self.create_inventory().json()
@@ -791,7 +831,7 @@ class InventoryApiTests(unittest.TestCase):
         changed = next(item for item in updated.json()["cartons"] if item["carton_id"] == carton["carton_id"])
         self.assertEqual(changed["review_status"], "pending")
 
-    def test_confirmed_inventory_cannot_be_modified(self) -> None:
+    def test_confirmed_inventory_can_be_modified_and_reconfirmation_is_required(self) -> None:
         created = self.create_inventory().json()
         inventory_url = f"/api/v1/inventory/sessions/{created['inventory_id']}"
         self.make_inventory_confirmable(created["inventory_id"])
@@ -802,17 +842,41 @@ class InventoryApiTests(unittest.TestCase):
             f"{inventory_url}/cartons/{created['cartons'][0]['carton_id']}",
             json={"class_name": "Carton"},
         )
-        removed = self.client.delete(
-            f"{inventory_url}/cartons/{created['cartons'][0]['carton_id']}"
-        )
         reverified = self.client.post(
             f"{inventory_url}/cartons/{created['cartons'][0]['carton_id']}/verify"
         )
+        removed = self.client.delete(
+            f"{inventory_url}/cartons/{created['cartons'][0]['carton_id']}"
+        )
 
-        self.assertEqual(added.status_code, 409)
-        self.assertEqual(edited.status_code, 409)
-        self.assertEqual(removed.status_code, 409)
-        self.assertEqual(reverified.status_code, 409)
+        self.assertEqual(added.status_code, 201, added.text)
+        self.assertEqual(edited.status_code, 200, edited.text)
+        self.assertEqual(reverified.status_code, 200, reverified.text)
+        self.assertEqual(removed.status_code, 204, removed.text)
+        session = self.client.get(inventory_url).json()
+        self.assertEqual(session["status"], "draft")
+        self.assertTrue(all(carton["review_status"] == "pending" for carton in session["cartons"]))
+        reconfirm = self.client.post(f"{inventory_url}/confirm")
+        self.assertEqual(reconfirm.status_code, 409)
+
+    def test_failed_confirmed_inventory_mutation_rolls_back_without_reopening(self) -> None:
+        created = self.create_inventory().json()
+        inventory_id = created["inventory_id"]
+        inventory_url = f"/api/v1/inventory/sessions/{inventory_id}"
+        self.make_inventory_confirmable(inventory_id)
+        self.assertEqual(self.client.post(f"{inventory_url}/confirm").status_code, 200)
+        before = self.client.get(inventory_url).json()
+
+        failed = self.client.post(
+            f"{inventory_url}/cartons",
+            json={"class_name": "Carton", "bounding_box": {"x1": 1, "y1": 1, "x2": 9999, "y2": 9999}},
+        )
+        after = self.client.get(inventory_url).json()
+
+        self.assertIn(failed.status_code, (400, 422))
+        self.assertEqual(after["status"], "confirmed")
+        self.assertEqual(after["revision"], before["revision"])
+        self.assertEqual(after["carton_count"], before["carton_count"])
 
     def test_unknown_carton_cannot_be_edited_or_removed(self) -> None:
         created = self.create_inventory().json()

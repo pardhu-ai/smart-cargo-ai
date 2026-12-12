@@ -5,7 +5,7 @@ from typing import Mapping
 from uuid import UUID
 
 from inventory.schemas import AxisProvenanceSet, CartonRecord, InventorySession
-from inventory.service import InventoryNotFound, InventoryService
+from inventory.service import InventoryAlreadyConfirmed, InventoryNotFound, InventoryService
 from optimization.packer import pack_cartons
 from optimization.schemas import (
     CartonPackingInput,
@@ -38,6 +38,10 @@ class OptimizationInventoryNotReady(Exception):
     def __init__(self, issues: list[CartonReadinessIssue]) -> None:
         super().__init__(issues)
         self.issues = tuple(issues)
+
+
+class OptimizationInventoryStaleSnapshot(Exception):
+    """The inventory changed while its packing plan was being calculated."""
 
 
 @dataclass(frozen=True)
@@ -140,6 +144,14 @@ class OptimizationService:
         packing_response = pack_cartons(
             PackingRequest(container=container_spec, cartons=carton_inputs)
         )
+        try:
+            self._inventory_service.assert_current_confirmation(
+                inventory_id, inventory.revision
+            )
+        except InventoryAlreadyConfirmed as error:
+            raise OptimizationInventoryStaleSnapshot(
+                "Inventory changed while packing was being calculated. Confirm it again before packing."
+            ) from error
         return OptimizationServiceResult(
             packing_response=packing_response,
             dimension_provenance=tuple(provenance_records),
@@ -185,6 +197,7 @@ __all__ = [
     "OptimizationInventoryNotConfirmed",
     "OptimizationInventoryNotFound",
     "OptimizationInventoryNotReady",
+    "OptimizationInventoryStaleSnapshot",
     "OptimizationService",
     "OptimizationServiceResult",
 ]

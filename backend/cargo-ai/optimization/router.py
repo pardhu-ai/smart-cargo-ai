@@ -13,6 +13,7 @@ from optimization.service import (
     OptimizationInventoryNotConfirmed,
     OptimizationInventoryNotFound,
     OptimizationInventoryNotReady,
+    OptimizationInventoryStaleSnapshot,
     OptimizationService,
 )
 
@@ -59,6 +60,11 @@ def optimize_inventory(
                     for issue in error.issues
                 ],
             },
+        ) from error
+    except OptimizationInventoryStaleSnapshot as error:
+        raise HTTPException(
+            status_code=409,
+            detail="Inventory changed while packing was being calculated. Confirm it again before packing.",
         ) from error
 
     return OptimizationApiResponse(

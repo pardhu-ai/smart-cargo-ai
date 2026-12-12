@@ -1,0 +1,196 @@
+<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="Review cartons in a SmartCargo AI inventory session.">
+  <title>Carton Review — SmartCargo AI</title>
+  <link rel="preconnect" href="https://cdn.jsdelivr.net" crossorigin>
+  <link href="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/css/bootstrap.min.css" rel="stylesheet">
+  <link href="css/styles.css" rel="stylesheet">
+  <link href="css/inventory.css" rel="stylesheet">
+  <link href="css/dialog.css" rel="stylesheet">
+  <script src="js/inventory-image-store.js" defer></script>
+  <script src="js/dialog.js" defer></script>
+  <script src="js/inventory.js" defer></script>
+</head>
+<body class="inventory-page">
+  <header class="inventory-header">
+    <nav class="navbar navbar-expand-lg" aria-label="Inventory navigation">
+      <div class="container">
+        <a class="navbar-brand brand-mark" href="index.html" aria-label="SmartCargo AI home">SmartCargo <span>AI.</span></a>
+        <div class="inventory-header-actions order-lg-3">
+          <button id="theme-toggle" class="theme-toggle" type="button" aria-label="Switch to dark theme" title="Switch theme" aria-pressed="false">
+            <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"></circle><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"></path></svg>
+            <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.9 13A8.5 8.5 0 0 1 11 3.1 8.6 8.6 0 1 0 20.9 13Z"></path></svg>
+          </button>
+          <button class="navbar-toggler" type="button" data-bs-toggle="collapse" data-bs-target="#inventory-nav" aria-controls="inventory-nav" aria-expanded="false" aria-label="Toggle navigation">
+            <span class="navbar-toggler-icon"></span>
+          </button>
+        </div>
+        <div id="inventory-nav" class="collapse navbar-collapse order-lg-2">
+          <ul class="navbar-nav ms-auto align-items-lg-center">
+            <li class="nav-item"><a class="nav-link" href="workspace.html">Dashboard</a></li>
+            <li class="nav-item"><a class="nav-link" href="analysis.html">New Cargo Analysis</a></li>
+            <li class="nav-item"><a class="nav-link" href="auth.html">Account</a></li>
+          </ul>
+        </div>
+      </div>
+    </nav>
+  </header>
+
+  <main class="container-fluid inventory-main">
+    <nav aria-label="Breadcrumb" class="inventory-breadcrumb">
+      <a href="workspace.html">Dashboard</a><span aria-hidden="true">/</span><a href="analysis.html">Cargo analysis</a><span aria-hidden="true">/</span><span aria-current="page">Carton review</span>
+    </nav>
+
+    <section class="inventory-intro" aria-labelledby="inventory-title">
+      <p class="eyebrow">Carton review</p>
+      <h1 id="inventory-title">Inventory Session</h1>
+      <p>Review each source image and enter verified carton dimensions. Carton records and statuses come from the inventory service.</p>
+    </section>
+
+    <section id="inventory-loading" class="inventory-state-card" role="status" aria-live="polite" hidden>
+      <span class="inventory-spinner" aria-hidden="true"></span><p>Loading inventory session…</p>
+    </section>
+    <section id="inventory-invalid" class="inventory-state-card inventory-state-error" role="alert" hidden>
+      <h2>Inventory ID is missing or invalid</h2>
+      <p>Open this page from the Review Cartons &amp; Dimensions action after creating an inventory.</p>
+      <a class="btn btn-primary" href="analysis.html">Return to cargo analysis</a>
+    </section>
+    <section id="inventory-not-found" class="inventory-state-card inventory-state-error" role="alert" hidden>
+      <h2>Inventory session not found</h2>
+      <p>The backend could not find this session. It may have expired or the service may have restarted.</p>
+      <a class="btn btn-outline-secondary" href="analysis.html">Start a new analysis</a>
+    </section>
+    <section id="inventory-error" class="inventory-state-card inventory-state-error" role="alert" hidden>
+      <h2>Could not load this inventory</h2>
+      <p id="inventory-error-message"></p>
+      <button id="retry-inventory" class="btn btn-outline-secondary" type="button">Retry</button>
+    </section>
+
+    <section id="inventory-content" class="inventory-content" aria-labelledby="session-summary-title" hidden>
+      <div class="inventory-summary-card">
+        <div class="inventory-summary-heading">
+          <div><p class="eyebrow">Inventory session</p><h2 id="session-summary-title">Session details</h2></div>
+          <div class="session-heading-actions"><span id="session-status" class="inventory-status"></span><button id="refresh-session" class="btn btn-outline-secondary refresh-session-button" type="button">Refresh session</button></div>
+        </div>
+        <dl class="session-metrics">
+          <div><dt>Inventory ID</dt><dd id="session-id"></dd></div>
+          <div><dt>Images</dt><dd id="session-image-count"></dd></div>
+          <div><dt>Total cartons</dt><dd id="session-carton-count"></dd></div>
+        </dl>
+        <p id="session-refresh-status" class="session-refresh-status" role="status" aria-live="polite" hidden></p>
+      </div>
+
+      <section class="inventory-image-card inventory-gallery-section" aria-labelledby="source-image-title">
+        <div class="inventory-section-heading">
+          <div><p class="eyebrow">Source images</p><h2 id="source-image-title">Images &amp; carton dimensions</h2></div>
+          <label class="show-boxes-control"><input id="show-other-boxes" type="checkbox" checked> Show all carton outlines</label>
+        </div>
+        <div id="image-gallery" class="image-gallery" aria-live="polite"></div>
+        <p id="inventory-image-unavailable" class="inventory-image-unavailable" role="status" hidden></p>
+        <div class="dimension-save-bar">
+          <div><strong>Save dimension changes</strong><p>Saved dimensions remain unverified until explicitly verified.</p></div>
+          <button id="save-all-dimensions" class="btn btn-primary" type="button">Save Dimensions</button>
+        </div>
+        <div id="dimensions-feedback" class="dimensions-feedback" role="status" aria-live="polite" hidden></div>
+      </section>
+
+      <details class="advanced-carton-tools">
+        <summary>Advanced carton editing</summary>
+      <section class="cartons-section" aria-labelledby="cartons-title">
+        <div class="inventory-section-heading">
+          <div><p class="eyebrow">Carton review</p><h2 id="cartons-title">Detection records</h2></div>
+          <div class="carton-heading-actions"><span id="cartons-section-count" class="carton-count-badge"></span><button id="add-carton-toggle" class="btn btn-outline-secondary add-carton-toggle" type="button" hidden>Add Carton</button></div>
+        </div>
+        <form id="add-carton-form" class="add-carton-form" hidden>
+          <div class="add-carton-form-heading"><h3>Add a missed carton</h3><p>Manually added records have no YOLO confidence. Bounding box coordinates are optional.</p></div>
+          <label class="field-label" for="new-carton-class">Carton class</label>
+          <input id="new-carton-class" class="form-control review-input" type="text" maxlength="80" value="Carton" required>
+          <fieldset class="bbox-fieldset">
+            <legend>Bounding box (optional)</legend>
+            <div class="bbox-input-grid">
+              <label for="new-bbox-x1">x1<input id="new-bbox-x1" class="form-control review-input" type="number" min="0" step="any"></label>
+              <label for="new-bbox-y1">y1<input id="new-bbox-y1" class="form-control review-input" type="number" min="0" step="any"></label>
+              <label for="new-bbox-x2">x2<input id="new-bbox-x2" class="form-control review-input" type="number" min="0" step="any"></label>
+              <label for="new-bbox-y2">y2<input id="new-bbox-y2" class="form-control review-input" type="number" min="0" step="any"></label>
+            </div>
+          </fieldset>
+          <div id="add-carton-feedback" class="carton-action-feedback" role="status" aria-live="polite" hidden></div>
+          <div class="form-action-row"><button id="add-carton-submit" class="btn btn-primary" type="submit">Add Carton</button><button id="add-carton-cancel" class="btn btn-link" type="button">Cancel</button></div>
+        </form>
+        <div id="carton-empty" class="carton-empty" hidden>
+          <h3>No cartons in this inventory</h3>
+          <p>The backend returned an empty carton list for this session.</p>
+        </div>
+        <div id="carton-list" class="carton-list"></div>
+
+        <section id="selected-carton-panel" class="selected-carton-panel" aria-labelledby="selected-carton-title" hidden>
+          <div class="selected-carton-heading">
+            <div><p class="eyebrow">Selected carton</p><h3 id="selected-carton-title">Carton review details</h3><p id="selected-carton-id" class="carton-id"></p></div>
+            <span id="selected-review-status" class="review-badge"></span>
+          </div>
+          <div class="selected-carton-facts">
+            <p><span>Source</span><strong id="selected-carton-source"></strong></p>
+            <p><span>YOLO confidence</span><strong id="selected-carton-confidence"></strong></p>
+            <p><span>Current bounding box</span><strong id="selected-current-box"></strong></p>
+            <p><span>Original YOLO box</span><strong id="selected-original-box"></strong></p>
+          </div>
+          <form id="carton-edit-form" class="carton-edit-form" novalidate>
+            <h4>Edit carton record</h4>
+            <label class="field-label" for="carton-class-input">Carton class</label>
+            <input id="carton-class-input" class="form-control review-input" type="text" maxlength="80" required>
+            <fieldset class="bbox-fieldset">
+              <legend>Bounding box · original image pixels</legend>
+              <div class="bbox-input-grid">
+                <label for="bbox-x1">x1<input id="bbox-x1" class="form-control review-input" type="number" min="0" step="any"></label>
+                <label for="bbox-y1">y1<input id="bbox-y1" class="form-control review-input" type="number" min="0" step="any"></label>
+                <label for="bbox-x2">x2<input id="bbox-x2" class="form-control review-input" type="number" min="0" step="any"></label>
+                <label for="bbox-y2">y2<input id="bbox-y2" class="form-control review-input" type="number" min="0" step="any"></label>
+              </div>
+            </fieldset>
+            <p id="carton-draft-note" class="carton-draft-note" hidden>Unsaved edits are kept while you switch cartons.</p>
+            <div id="carton-edit-feedback" class="carton-action-feedback" role="status" aria-live="polite" hidden></div>
+            <div class="form-action-row">
+              <button id="save-carton-edit" class="btn btn-primary" type="submit" disabled>Save Edits</button>
+              <button id="reset-carton-edit" class="btn btn-outline-secondary" type="button">Discard Edits</button>
+              <button id="verify-carton" class="btn btn-outline-primary" type="button">Verify Carton</button>
+              <button id="remove-carton" class="btn btn-link remove-carton-button" type="button">Remove Carton</button>
+            </div>
+          </form>
+        </section>
+      </section>
+      </details>
+      <p class="inventory-phase-note">Carton review verification and dimension verification are separate. Editing a confirmed inventory reopens it and requires explicit review and confirmation before packing again.</p>
+      <section id="inventory-confirmation-panel" class="inventory-confirmation-panel" aria-labelledby="inventory-confirmation-title">
+        <div class="inventory-confirmation-copy">
+          <h2 id="inventory-confirmation-title">Inventory readiness</h2>
+          <p id="confirmation-readiness" class="confirmation-readiness" role="status" aria-live="polite"></p>
+        </div>
+        <div class="inventory-confirmation-actions">
+          <button id="confirm-inventory" class="btn btn-primary" type="button" disabled>Confirm Inventory</button>
+          <a id="configure-loading-area" class="btn btn-primary" href="" hidden>Configure Loading Area <span aria-hidden="true">→</span></a>
+        </div>
+        <p id="confirmation-feedback" class="confirmation-feedback" role="status" aria-live="polite" hidden></p>
+      </section>
+    </section>
+
+    <div id="image-lightbox" class="image-lightbox" role="dialog" aria-modal="true" aria-label="Expanded source image" hidden>
+      <button id="lightbox-close" class="lightbox-close" type="button" aria-label="Close expanded image">×</button>
+      <img id="lightbox-image" alt="Expanded original cargo image">
+      <p id="lightbox-caption" class="lightbox-caption"></p>
+    </div>
+  </main>
+
+  <footer class="site-footer inventory-footer">
+    <div class="container d-flex flex-column flex-md-row justify-content-between align-items-md-center gap-3">
+      <a class="footer-brand" href="index.html">SmartCargo <span>AI.</span></a>
+      <nav aria-label="Footer navigation" class="footer-nav"><a href="workspace.html">Dashboard</a><a href="analysis.html">Cargo analysis</a><a href="auth.html">Account</a></nav>
+      <small>Final Year Project · SmartCargo AI</small>
+    </div>
+  </footer>
+
+  <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js" defer></script>
+</body>
+</html>
